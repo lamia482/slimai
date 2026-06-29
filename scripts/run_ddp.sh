@@ -28,16 +28,29 @@ fi
 ##### set environment variables for distributed training
 
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
+# SLIMAI_DIST_BLOCKING=1: sync NPU/CUDA ops + HCCL/NCCL blocking wait for precise error site
+export SLIMAI_DIST_BLOCKING=${SLIMAI_DIST_BLOCKING:-0}
 if [ "${DEVICE}" = "cuda" ]; then
   export NCCL_P2P_DISABLE=${NCCL_P2P_DISABLE:-1}
   export NCCL_IB_DISABLE=${NCCL_IB_DISABLE:-1}
   export NCCL_DEBUG=${NCCL_DEBUG:-INFO}
   export NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-eth0}
   export GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME:-${NCCL_SOCKET_IFNAME}}
+  if [ "${SLIMAI_DIST_BLOCKING}" = "1" ]; then
+    export NCCL_BLOCKING_WAIT=1
+    export NCCL_ASYNC_ERROR_HANDLING=1
+    export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+  fi
 elif [ "${DEVICE}" = "npu" ]; then
   export HCCL_CONNECT_TIMEOUT=${HCCL_CONNECT_TIMEOUT:-3600}
   export HCCL_EXEC_TIMEOUT=${HCCL_EXEC_TIMEOUT:-3600}
   export GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME:-eth0}
+  if [ "${SLIMAI_DIST_BLOCKING}" = "1" ]; then
+    export ASCEND_LAUNCH_BLOCKING=1
+    export HCCL_BLOCKING_WAIT=1
+    export HCCL_ASYNC_ERROR_HANDLING=1
+    export HCCL_DESYNC_DEBUG=1
+  fi
 else
   export GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME:-eth0}
 fi
@@ -60,7 +73,7 @@ if [ -z "${MASTER_ADDR}" ]; then
   fi
 fi
 MASTER_PORT=${MASTER_PORT:-${free_port}}
-MAX_RESTARTS=${MAX_RESTARTS:-3} # 0 for no restart, set default to 3 for 3 times restart
+MAX_RESTARTS=${MAX_RESTARTS:-0} # 0 for no restart, set default to 3 for 3 times restart
 JOB_ID=${JOB_ID:-${MASTER_PORT}}
 
 ##### print job info
@@ -78,6 +91,12 @@ JOB_ID: ${JOB_ID}
 MASTER_ADDR: ${MASTER_ADDR}
 MASTER_PORT: ${MASTER_PORT}
 MAX_RESTARTS: ${MAX_RESTARTS}
+SLIMAI_DIST_BLOCKING: ${SLIMAI_DIST_BLOCKING:-0}
+ASCEND_LAUNCH_BLOCKING: ${ASCEND_LAUNCH_BLOCKING:-N/A}
+HCCL_BLOCKING_WAIT: ${HCCL_BLOCKING_WAIT:-N/A}
+HCCL_ASYNC_ERROR_HANDLING: ${HCCL_ASYNC_ERROR_HANDLING:-N/A}
+HCCL_DESYNC_DEBUG: ${HCCL_DESYNC_DEBUG:-N/A}
+NCCL_BLOCKING_WAIT: ${NCCL_BLOCKING_WAIT:-N/A}
 ===================
 """
 

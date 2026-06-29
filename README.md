@@ -112,7 +112,7 @@ flowchart LR
 - **BaseArch** (`slimai/models/arch/base_arch.py`): Base class for `init_layers(backbone, neck, head)`, `init_solver`, `init_loss`, `compile`/`checkpointing`, `extract()`; subclasses implement `_forward_tensor` / `_postprocess` and hooks.
 - **Pipeline** (`slimai/models/component/pipeline.py`): Default `backbone → neck → head` chain for generic classification.
 - **Task Archs**: **ClassificationArch** (logits/softmax/labels); **MIL** (bag-of-instances, `embedding_group_size`, optional freeze_backbone, backbone → neck → head); **DINO**; **DetectionArch**.
-- MIL necks in `slimai/models/component/kmil.py`: **WMIL**, **SortWMIL**, **THCAHeadC3**, etc., aligned with pathology (e.g. TBS/BRAF) labels.
+- MIL necks in `slimai/models/component/` (**ABMIL**, **TransMIL**, **KTransMIL**), aligned with pathology MIL workflows.
 
 ### Pathology & MIL
 

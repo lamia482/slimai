@@ -3,8 +3,8 @@ from .vit import ViT
 from .mlp import MLP
 from .plugin import Plugin
 from .abmil import ABMIL
+from .transmil import TransMIL, KTransMIL
 from slimai.helper.features.builder import PatchEncoderBackbone
-from .kmil import KMIL, WMIL, SortWMIL, THCAHeadC3, THCAHeadC3BRAF
 
 
 __all__ = [
@@ -13,9 +13,7 @@ __all__ = [
   "MLP",
   "Plugin",
   "ABMIL",
+  "TransMIL",
+  "KTransMIL",
   "PatchEncoderBackbone",
-  "KMIL",
-  "WMIL", 
-  "SortWMIL", 
-  "THCAHeadC3", "THCAHeadC3BRAF", 
 ]

@@ -406,8 +406,12 @@ def infer_patch_features(
   else:
     if extractor.slide_encoder is not None:
       with torch.inference_mode():
-        slide_output = extractor.slide_encoder(torch.cat(outputs, dim=0).to(extractor.device)).cpu()
-      outputs.append(slide_output)
+        slide_output = extractor.slide_encoder(
+          torch.cat(outputs, dim=0).to(extractor.device)
+        )
+        if isinstance(slide_output, (tuple, list)):
+          slide_output = slide_output[0]
+        outputs.append(slide_output.cpu())
 
     feature_np = torch.cat(outputs, dim=0).numpy().astype(np.float32)
 

@@ -15,4 +15,4 @@ import torch
 torch.hub.set_dir(TORCH_HUB_DIR)
 
 ##### VERSION #####
-VERSION = "0.3.0"
+VERSION = "0.4.0"

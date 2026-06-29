@@ -13,12 +13,14 @@ SLIDE_ENCODER_INPUT_NAME = "embedding_arr"
 SLIDE_ENCODER_OUTPUT_NAMES_MIL = [
   "bag_embedding",
   "attention_weights",
+  "attention_logits",
   "logits",
   "softmax",
 ]
 SLIDE_ENCODER_OUTPUT_NAMES_HIERARCHICAL = [
   "bag_embedding",
   "attention_weights",
+  "attention_logits",
   "primary_logits",
   "primary_softmax",
   "secondary_logits_flat",
@@ -39,6 +41,7 @@ __all__ = [
   "SLIDE_ENCODER_OUTPUT_NAMES_MIL",
   "SLIDE_ENCODER_OUTPUT_NAMES_HIERARCHICAL",
 ]
+
 
 @MODELS.register_module()
 class MIL(ClassificationArch):
@@ -115,18 +118,19 @@ class MIL(ClassificationArch):
     """
     embedding_list = self._collect_embedding_list(batch_data)
     backbone = embedding_list
-    neck, atten_weights = self.model.neck(backbone) # type: ignore # (B, D)
+    neck, atten_weights, atten_logits = self.model.neck(backbone) # type: ignore # (B, D)
     head = self.model.head(neck) # type: ignore # (B, C)
 
     if return_flow:
       return dict(
         backbone=backbone,
         atten_weights=atten_weights,
+        atten_logits=atten_logits,
         neck=neck,
         head=head,
       )
     else:
-      return atten_weights, head # type: ignore
+      return atten_weights, atten_logits, head # type: ignore
 
   def _forward_loss(self, 
               embedding_dict: Dict[str, torch.Tensor], 
@@ -183,19 +187,23 @@ class MIL(ClassificationArch):
                   batch_info: DataSample) -> DataSample: 
     if isinstance(batch_data, dict):
       atten_weights = batch_data["atten_weights"]
+      atten_logits = batch_data["atten_logits"]
       cls_logits = batch_data["head"]
     else:
-      atten_weights, cls_logits = batch_data
+      atten_weights, atten_logits, cls_logits = batch_data
     
     super()._postprocess(cls_logits, batch_info)
     normalized_attentions = self._normalize_batch_attentions(atten_weights)
+    normalized_logits = self._normalize_batch_attentions(atten_logits)
     batch_info.output.update(dict(
       patch_attentions=normalized_attentions,
       attentions=normalized_attentions,
       atten_weights=normalized_attentions,
+      patch_attention_logits=normalized_logits,
+      attention_logits=normalized_logits,
+      atten_logits=normalized_logits,
     ))
 
-    # Only compute topk/tailk when attention weights are tensors (e.g. ABMIL); WMIL returns list of lists
     if atten_weights and all(torch.is_tensor(al) for al in atten_weights):
       topk = 8*8
       atten_topk = [al.topk(k=min(topk, al.shape[-1]), dim=-1, largest=True) for al in atten_weights]
@@ -277,7 +285,7 @@ class MIL(ClassificationArch):
     neck = self.model.neck # type: ignore
     if not hasattr(neck, "export_model"):
       raise ValueError(
-        f"Neck {type(neck).__name__} does not support export; use ABMIL."
+        f"Neck {type(neck).__name__} does not support export; use ABMIL, TransMIL or KTransMIL."
       )
     return
 
@@ -312,10 +320,10 @@ class _MilExport(torch.nn.Module):
     return
 
   def forward(self, embedding_arr: torch.Tensor):
-    bag_embedding, attention_weights = self.neck(embedding_arr)
+    bag_embedding, attention_weights, attention_logits = self.neck(embedding_arr)
     logits = self.head(bag_embedding.unsqueeze(0)).squeeze(0)
     softmax = torch.softmax(logits, dim=0)
-    return bag_embedding, attention_weights, logits, softmax
+    return bag_embedding, attention_weights, attention_logits, logits, softmax
 
 
 class _HierarchicalMilExport(torch.nn.Module):
@@ -337,7 +345,7 @@ class _HierarchicalMilExport(torch.nn.Module):
     return
 
   def forward(self, embedding_arr: torch.Tensor):
-    bag_embedding, attention_weights = self.neck(embedding_arr)
+    bag_embedding, attention_weights, attention_logits = self.neck(embedding_arr)
     neck_batch = bag_embedding.unsqueeze(0)
     primary_logits = self.primary_head(neck_batch).squeeze(0)
     marginal_logits = self.marginal_head(neck_batch).squeeze(0)
@@ -361,6 +369,7 @@ class _HierarchicalMilExport(torch.nn.Module):
     return (
       bag_embedding,
       attention_weights,
+      attention_logits,
       primary_logits,
       primary_softmax,
       secondary_output["secondary_logits_flat"].squeeze(0),
@@ -464,7 +473,7 @@ class HierarchicalMIL(MIL):
     return_flow: bool = False
   ) -> Union[Tuple[Any, ...], Dict[str, Any]]:
     backbone = self._collect_embedding_list(batch_data)
-    neck, atten_weights = self.model.neck(backbone) # type: ignore
+    neck, atten_weights, atten_logits = self.model.neck(backbone) # type: ignore
     primary_logits = self.model.primary_head(neck) # type: ignore
     marginal_logits = self.model.marginal_head(neck) # type: ignore
     secondary_logits = {
@@ -476,12 +485,13 @@ class HierarchicalMIL(MIL):
       return dict(
         backbone=backbone,
         atten_weights=atten_weights,
+        atten_logits=atten_logits,
         neck=neck,
         primary_logits=primary_logits,
         marginal_logits=marginal_logits,
         secondary_logits=secondary_logits,
       )
-    return atten_weights, primary_logits, marginal_logits, secondary_logits
+    return atten_weights, atten_logits, primary_logits, marginal_logits, secondary_logits
 
   def _build_slide_export_module(self) -> torch.nn.Module:
     return _HierarchicalMilExport(self).eval()
@@ -660,11 +670,12 @@ class HierarchicalMIL(MIL):
   def _postprocess(self, batch_data, batch_info: DataSample) -> DataSample:
     if isinstance(batch_data, dict):
       atten_weights = batch_data["atten_weights"]
+      atten_logits = batch_data["atten_logits"]
       primary_logits = batch_data["primary_logits"]
       marginal_logits = batch_data["marginal_logits"]
       secondary_logits = batch_data["secondary_logits"]
     else:
-      atten_weights, primary_logits, marginal_logits, secondary_logits = batch_data
+      atten_weights, atten_logits, primary_logits, marginal_logits, secondary_logits = batch_data
 
     primary_softmax = torch.softmax(primary_logits, dim=1)
     primary_scores = primary_softmax.max(dim=1).values
@@ -704,10 +715,14 @@ class HierarchicalMIL(MIL):
       ),
     )
     normalized_attentions = self._normalize_batch_attentions(atten_weights)
+    normalized_logits = self._normalize_batch_attentions(atten_logits)
     batch_info.output.update(dict(
       patch_attentions=normalized_attentions,
       attentions=normalized_attentions,
       atten_weights=normalized_attentions,
+      patch_attention_logits=normalized_logits,
+      attention_logits=normalized_logits,
+      atten_logits=normalized_logits,
     ))
 
     if atten_weights and all(torch.is_tensor(al) for al in atten_weights):

@@ -129,6 +129,7 @@ class Exporter:
           dynamic_axes={
             SLIDE_ENCODER_INPUT_NAME: {0: "num_patches"},
             "attention_weights": {0: "num_patches"},
+            "attention_logits": {0: "num_patches"},
           },
           opset_version=opset_version,
           device=device,
@@ -143,7 +144,7 @@ class Exporter:
     export_meta = dict(
       opset_version=opset_version,
       device=device,
-      schema_version="hier_v2" if self.is_hierarchical else "mil_v1",
+      schema_version="hier_v3" if self.is_hierarchical else "mil_v2",
       slide_output_names=list(self.slide_output_names),
     )
     if self.is_hierarchical:

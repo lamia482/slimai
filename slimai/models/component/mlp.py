@@ -96,13 +96,16 @@ class _MLPExport(torch.nn.Module):
     self.act = source.act
     self.dropout = source.dropout
     self.n_layer = source.n_layer
-    norm_keys = sorted(int(key) for key in source.norm.keys())
-    if len(norm_keys) >= 2:
-      self.norm_hidden = source.norm[str(norm_keys[0])]
-      self.norm_bottleneck = source.norm[str(norm_keys[-1])]
-    elif len(norm_keys) == 1:
-      self.norm_hidden = source.norm[str(norm_keys[0])]
-      self.norm_bottleneck = torch.nn.Identity()
+    norm_dims = sorted(int(key) for key in source.norm.keys())
+    if len(norm_dims) == 1:
+      shared_norm = source.norm[str(norm_dims[0])]
+      self.norm_hidden = shared_norm
+      self.norm_bottleneck = shared_norm
+    elif len(norm_dims) >= 2:
+      hidden_dim = max(norm_dims)
+      bottleneck_dim = min(norm_dims)
+      self.norm_hidden = source.norm[str(hidden_dim)]
+      self.norm_bottleneck = source.norm[str(bottleneck_dim)]
     else:
       self.norm_hidden = torch.nn.Identity()
       self.norm_bottleneck = torch.nn.Identity()

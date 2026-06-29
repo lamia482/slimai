@@ -823,8 +823,16 @@ class Runner(object):
       help_utils.print_log(f"Archived source code to: {dst_source_code_dir}")
       help_utils.print_log(f"Last git commit id: {slimai.get_last_commit_id()}")
 
+    help_utils.print_log(
+      "archive_env: reached pre-sync barrier",
+      main_process_only=False,
+    )
     if self.dist.env.is_dist_initialized():
       self.dist.env.sync()
+    help_utils.print_log(
+      "archive_env: passed post-sync barrier",
+      main_process_only=False,
+    )
 
     help_utils.print_log(f"Experiment work dir: {self.work_dir}")
     return

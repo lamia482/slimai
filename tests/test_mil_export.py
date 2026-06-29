@@ -1,9 +1,8 @@
 import torch
+from mmengine.config import ConfigDict
 
 from slimai.helper.features import extract as feature_extract
 from slimai.models.arch.mil import MIL
-from slimai.models.component.abmil import ABMIL
-from slimai.models.component.mlp import MLP
 
 
 def _fake_uni_builder(cache_dir: str):
@@ -23,6 +22,8 @@ def test_mil_export_artifacts_dual_onnx(monkeypatch):
     backbone=dict(type="PatchEncoderBackbone", encoder_name="UNI", cache_dir="/tmp"),
     neck=dict(type="ABMIL", input_dim=32, hidden_dim=16, attention="gated", dropout=0.0),
     head=dict(type="MLP", input_dim=32, output_dim=3, n_layer=2, dropout=0.0),
+    loss=dict(type="BasicClassificationLoss"),
+    solver=ConfigDict(type="torch.optim.SGD", lr=0.01),
     freeze_backbone=True,
   )
   artifacts = arch.export_artifacts()
@@ -32,7 +33,7 @@ def test_mil_export_artifacts_dual_onnx(monkeypatch):
   embedding = patch_encoder(patches)
   outputs = slide_encoder(embedding)
   assert embedding.shape == (5, 32)
-  assert len(outputs) == 4
+  assert len(outputs) == 5
 
 
 def test_mil_export_rejects_identity_backbone(monkeypatch):
@@ -41,6 +42,8 @@ def test_mil_export_rejects_identity_backbone(monkeypatch):
     backbone=dict(type="torch.nn.Identity"),
     neck=dict(type="ABMIL", input_dim=32, hidden_dim=16, attention="gated", dropout=0.0),
     head=dict(type="MLP", input_dim=32, output_dim=3, n_layer=2, dropout=0.0),
+    loss=dict(type="BasicClassificationLoss"),
+    solver=ConfigDict(type="torch.optim.SGD", lr=0.01),
     freeze_backbone=True,
   )
   try:

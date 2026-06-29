@@ -30,30 +30,17 @@ TRAIN_AUGMENTER = dict(
   ],
 )
 
-if NUM_CLASSES == 3:
-  HEAD = dict(
-    type="THCAHeadC3",
-    input_dim=EMBEDDING_DIM + int(USE_BAG_HAT),
-    output_dim=NUM_CLASSES,
-    hidden_dim=EMBEDDING_DIM,
-    bottleneck_dim=max(64, EMBEDDING_DIM // 2),
-    n_layer=1,
-    act="gelu",
-    norm="layer_norm",
-    dropout=0.5,
-  )
-else:
-  HEAD = dict(
-    type="MLP",
-    input_dim=EMBEDDING_DIM + int(USE_BAG_HAT),
-    output_dim=NUM_CLASSES,
-    hidden_dim=EMBEDDING_DIM,
-    bottleneck_dim=max(64, EMBEDDING_DIM // 2),
-    n_layer=1,
-    act="gelu",
-    norm="layer_norm",
-    dropout=0.5,
-  )
+HEAD = dict(
+  type="MLP",
+  input_dim=EMBEDDING_DIM + int(USE_BAG_HAT),
+  output_dim=NUM_CLASSES,
+  hidden_dim=EMBEDDING_DIM,
+  bottleneck_dim=max(64, EMBEDDING_DIM // 2),
+  n_layer=1,
+  act="gelu",
+  norm="layer_norm",
+  dropout=0.5,
+)
 
 
 def build_h5_dataset(key, *, shuffle=False, balance=False, with_augment=False):
@@ -121,7 +108,7 @@ MODEL = dict(
   freeze_backbone=False,
   backbone=dict(type="torch.nn.Identity"),
   neck=dict(
-    type="WMIL",
+    type="ABMIL",
     input_dim=EMBEDDING_DIM,
     hidden_dim=EMBEDDING_DIM,
     attention="gated",
