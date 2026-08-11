@@ -34,12 +34,22 @@ SLIDE_ENCODER_OUTPUT_NAMES_HIERARCHICAL = [
   "conditional_label",
 ]
 
+SLIDE_ENCODER_EXPLAIN_OUTPUT_NAMES = [
+  "attention_weights",
+  "patch_primary_softmax",
+  "patch_marginal_softmax",
+  "patch_conditional_softmax",
+  "patch_marginal_saliency",
+  "patch_conditional_saliency",
+]
+
 __all__ = [
   "MIL",
   "HierarchicalMIL",
   "SLIDE_ENCODER_INPUT_NAME",
   "SLIDE_ENCODER_OUTPUT_NAMES_MIL",
   "SLIDE_ENCODER_OUTPUT_NAMES_HIERARCHICAL",
+  "SLIDE_ENCODER_EXPLAIN_OUTPUT_NAMES",
 ]
 
 
@@ -144,8 +154,10 @@ class MIL(ClassificationArch):
 
   def _normalize_single_attention(self, attention: Any) -> torch.Tensor:
     if torch.is_tensor(attention):
-      tensor = attention.detach().reshape(-1).float()
-      return tensor
+      tensor = attention.detach().float()
+      if tensor.ndim == 2:
+        return tensor
+      return tensor.reshape(-1)
 
     if isinstance(attention, (list, tuple)):
       values: List[float] = []
@@ -384,6 +396,204 @@ class _HierarchicalMilExport(torch.nn.Module):
     )
 
 
+class _HierarchicalMilClamMb4Export(torch.nn.Module):
+  """HCLAM-MB4 slide export: z_fuse + per-branch secondary heads."""
+
+  def __init__(self, arch: "HierarchicalMIL"):
+    super().__init__()
+    neck_export = arch.model.neck.export_model() # type: ignore
+    self.neck = neck_export
+    self.marginal_head = arch.model.marginal_head.export_model() # type: ignore
+    self.secondary_heads = torch.nn.ModuleDict(
+      {name: head.export_model() for name, head in arch.model.secondary_heads.items()} # type: ignore
+    )
+    self.primary_head_keys = list(arch.primary_head_keys)
+    self.secondary_global_parent_idx = list(arch.secondary_global_parent_idx)
+    self.secondary_global_local_idx = list(arch.secondary_global_local_idx)
+    self.global_secondary_num_classes = int(arch.global_secondary_num_classes)
+    self._global_index_lookup = dict(arch._global_index_lookup)
+    self.primary_refine = None
+    if hasattr(arch.model, "primary_head") and hasattr(arch.model, "marginal_head"): # type: ignore
+      try:
+        primary_in = int(arch.model.primary_head.layers[0].in_features) # type: ignore
+        marginal_in = int(arch.model.marginal_head.layers[0].in_features) # type: ignore
+        if primary_in == marginal_in:
+          self.primary_refine = arch.model.primary_head.export_model() # type: ignore
+      except Exception:
+        self.primary_refine = None
+    return
+
+  def forward(self, embedding_arr: torch.Tensor):
+    z_fuse, alphas_primary, attention_logits, primary_branch_logits = self.neck(embedding_arr)
+    neck_batch = z_fuse.unsqueeze(0)
+    primary_logits = primary_branch_logits
+    if self.primary_refine is not None:
+      primary_logits = primary_logits + self.primary_refine(neck_batch).squeeze(0)
+
+    marginal_logits = self.marginal_head(neck_batch).squeeze(0)
+    secondary_logits_map = {}
+    branch_dim = z_fuse.shape[0] // len(self.primary_head_keys)
+    for branch_idx, head_name in enumerate(self.primary_head_keys):
+      z_k = z_fuse[branch_idx * branch_dim:(branch_idx + 1) * branch_dim].unsqueeze(0)
+      secondary_logits_map[head_name] = self.secondary_heads[head_name](z_k).squeeze(0).unsqueeze(0)
+
+    secondary_output = HierarchicalMIL._compute_secondary_outputs_static(
+      marginal_logits=marginal_logits.unsqueeze(0),
+      primary_logits=primary_logits.unsqueeze(0),
+      secondary_logits=secondary_logits_map,
+      primary_head_keys=self.primary_head_keys,
+      secondary_global_parent_idx=self.secondary_global_parent_idx,
+      secondary_global_local_idx=self.secondary_global_local_idx,
+      global_secondary_num_classes=self.global_secondary_num_classes,
+      global_index_lookup=self._global_index_lookup,
+    )
+    attention_weights = alphas_primary.max(dim=-1).values
+    primary_softmax = torch.softmax(primary_logits, dim=0)
+    primary_label = primary_logits.argmax(dim=0, keepdim=True).to(torch.int64)
+    return (
+      z_fuse,
+      attention_weights,
+      attention_logits.max(dim=-1).values,
+      primary_logits,
+      primary_softmax,
+      secondary_output["secondary_logits_flat"].squeeze(0),
+      secondary_output["secondary_local_softmax_flat"].squeeze(0),
+      secondary_output["marginal_logits"].squeeze(0),
+      secondary_output["marginal_softmax"].squeeze(0),
+      secondary_output["conditional_logits"].squeeze(0),
+      secondary_output["conditional_softmax"].squeeze(0),
+      primary_label,
+      secondary_output["marginal_labels"].squeeze(0).to(torch.int64),
+      secondary_output["conditional_labels"].squeeze(0).to(torch.int64),
+    )
+
+
+class _HierarchicalMilClamMb4ExplainExport(torch.nn.Module):
+  """CLAM-MB4 patch explain: branch attentions + per-patch secondary heads."""
+
+  def __init__(self, arch: "HierarchicalMIL"):
+    super().__init__()
+    self.neck = arch.model.neck.export_model() # type: ignore
+    self.secondary_heads = torch.nn.ModuleDict(
+      {name: head.export_model() for name, head in arch.model.secondary_heads.items()} # type: ignore
+    )
+    self.primary_head_keys = list(arch.primary_head_keys)
+    parent_idx = list(arch.secondary_global_parent_idx)
+    self.register_buffer(
+      "secondary_global_parent_idx",
+      torch.tensor(parent_idx, dtype=torch.int64),
+      persistent=False,
+    )
+    local_idx = list(arch.secondary_global_local_idx)
+    self.register_buffer(
+      "secondary_global_local_idx",
+      torch.tensor(local_idx, dtype=torch.int64),
+      persistent=False,
+    )
+    self.global_secondary_num_classes = int(arch.global_secondary_num_classes)
+    return
+
+  def forward(self, embedding_arr: torch.Tensor):
+    from slimai.explain.patch_path import compute_clam_mb4_patch_path_outputs
+
+    _, attention_weights, _, _ = self.neck(embedding_arr)
+    patch_out = compute_clam_mb4_patch_path_outputs(
+      patch_embeddings=embedding_arr,
+      attention=attention_weights,
+      secondary_heads=self.secondary_heads,
+      primary_head_keys=self.primary_head_keys,
+      secondary_global_parent_idx=self.secondary_global_parent_idx.tolist(),
+      secondary_global_local_idx=self.secondary_global_local_idx.tolist(),
+      global_secondary_num_classes=self.global_secondary_num_classes,
+    )
+    alpha_scalar = attention_weights.float().max(dim=-1).values
+    alpha_scalar = alpha_scalar / alpha_scalar.sum().clamp_min(1e-12)
+    patch_marginal_saliency = alpha_scalar.unsqueeze(-1) * patch_out["patch_marginal_softmax"]
+    patch_conditional_saliency = alpha_scalar.unsqueeze(-1) * patch_out["patch_conditional_softmax"]
+    return (
+      attention_weights,
+      patch_out["patch_primary_softmax"],
+      patch_out["patch_marginal_softmax"],
+      patch_out["patch_conditional_softmax"],
+      patch_marginal_saliency,
+      patch_conditional_saliency,
+    )
+
+
+class _HierarchicalMilExplainExport(torch.nn.Module):
+  """Patch-level explain export: embedding_arr [N,K] -> patch probs and saliency."""
+
+  def __init__(self, arch: "HierarchicalMIL"):
+    super().__init__()
+    self.neck = arch.model.neck.export_model() # type: ignore
+    self.primary_head = arch.model.primary_head.export_model() # type: ignore
+    self.marginal_head = arch.model.marginal_head.export_model() # type: ignore
+    self.secondary_heads = torch.nn.ModuleDict(
+      {name: head.export_model() for name, head in arch.model.secondary_heads.items()} # type: ignore
+    )
+    self.primary_head_keys = list(arch.primary_head_keys)
+    parent_idx = list(arch.secondary_global_parent_idx)
+    self.register_buffer(
+      "secondary_global_parent_idx",
+      torch.tensor(parent_idx, dtype=torch.int64),
+      persistent=False,
+    )
+    local_idx = list(arch.secondary_global_local_idx)
+    self.register_buffer(
+      "secondary_global_local_idx",
+      torch.tensor(local_idx, dtype=torch.int64),
+      persistent=False,
+    )
+    self.global_secondary_num_classes = int(arch.global_secondary_num_classes)
+    return
+
+  def forward(self, embedding_arr: torch.Tensor):
+    _, attention_weights, _ = self.neck(embedding_arr)
+    alpha = attention_weights.reshape(-1, 1)
+    alpha = alpha / alpha.sum().clamp_min(1e-12)
+
+    patch_primary_logits = self.primary_head(embedding_arr)
+    patch_marginal_logits = self.marginal_head(embedding_arr)
+    patch_primary_softmax = torch.softmax(patch_primary_logits, dim=-1)
+    patch_marginal_softmax = torch.softmax(patch_marginal_logits, dim=-1)
+
+    patch_primary_log_prob = F.log_softmax(patch_primary_logits, dim=-1)
+    patch_secondary_log_prob = {}
+    for head_name in self.primary_head_keys:
+      sec_logits = self.secondary_heads[head_name](embedding_arr)
+      patch_secondary_log_prob[head_name] = F.log_softmax(sec_logits, dim=-1)
+
+    num_patches = int(embedding_arr.shape[0])
+    device = embedding_arr.device
+    dtype = embedding_arr.dtype
+    conditional_logits = torch.zeros(
+      (num_patches, self.global_secondary_num_classes),
+      dtype=dtype,
+      device=device,
+    )
+    for global_idx in range(self.global_secondary_num_classes):
+      parent_idx = int(self.secondary_global_parent_idx[global_idx].item())
+      local_idx = int(self.secondary_global_local_idx[global_idx].item())
+      parent_key = self.primary_head_keys[parent_idx]
+      conditional_logits[:, global_idx] = (
+        patch_primary_log_prob[:, parent_idx]
+        + patch_secondary_log_prob[parent_key][:, local_idx]
+      )
+    patch_conditional_softmax = torch.softmax(conditional_logits, dim=-1)
+
+    patch_marginal_saliency = alpha * patch_marginal_softmax
+    patch_conditional_saliency = alpha * patch_conditional_softmax
+
+    return (
+      attention_weights,
+      patch_primary_softmax,
+      patch_marginal_softmax,
+      patch_conditional_softmax,
+      patch_marginal_saliency,
+      patch_conditional_saliency,
+    )
+
+
 @MODELS.register_module()
 class HierarchicalMIL(MIL):
   def __init__(
@@ -402,6 +612,7 @@ class HierarchicalMIL(MIL):
     secondary_global_parent_idx: Optional[List[int]] = None,
     secondary_global_local_idx: Optional[List[int]] = None,
     primary_head_keys: Optional[List[str]] = None,
+    ih_abmil_explain: Optional[Dict[str, Any]] = None,
   ):
     self.secondary_heads_cfg = secondary_heads or {}
     self.marginal_head_cfg = marginal_head
@@ -428,7 +639,57 @@ class HierarchicalMIL(MIL):
         zip(self.secondary_global_parent_idx, self.secondary_global_local_idx)
       )
     }
+    self.ih_abmil_explain = dict(ih_abmil_explain or {})
     return
+
+  def ih_abmil_explain_enabled(self) -> bool:
+    return bool(self.ih_abmil_explain.get("enable", False))
+
+  def _build_slide_explain_export_module(self) -> torch.nn.Module:
+    if self._is_clam_mb4_neck():
+      return _HierarchicalMilClamMb4ExplainExport(self).eval()
+    return _HierarchicalMilExplainExport(self).eval()
+
+  def _compute_patch_path_for_sample(
+    self,
+    patch_embeddings: torch.Tensor,
+    attention: torch.Tensor,
+  ) -> Dict[str, torch.Tensor]:
+    if self._is_clam_mb4_neck():
+      from slimai.explain.patch_path import compute_clam_mb4_patch_path_outputs
+
+      return compute_clam_mb4_patch_path_outputs(
+        patch_embeddings=patch_embeddings,
+        attention=attention,
+        secondary_heads=self.model.secondary_heads, # type: ignore
+        primary_head_keys=self.primary_head_keys,
+        secondary_global_parent_idx=self.secondary_global_parent_idx,
+        secondary_global_local_idx=self.secondary_global_local_idx,
+        global_secondary_num_classes=self.global_secondary_num_classes,
+      )
+    from slimai.explain.patch_path import compute_patch_path_outputs
+
+    return compute_patch_path_outputs(
+      patch_embeddings=patch_embeddings,
+      attention=attention,
+      primary_head=self.model.primary_head, # type: ignore
+      marginal_head=self.model.marginal_head, # type: ignore
+      secondary_heads=self.model.secondary_heads, # type: ignore
+      primary_head_keys=self.primary_head_keys,
+      secondary_global_parent_idx=self.secondary_global_parent_idx,
+      secondary_global_local_idx=self.secondary_global_local_idx,
+      global_secondary_num_classes=self.global_secondary_num_classes,
+    )
+
+  def export_artifacts(self, *, cache_dir=None, cfg=None) -> Dict[str, Any]:
+    artifacts = super().export_artifacts(cache_dir=cache_dir, cfg=cfg)
+    explain_cfg = self.ih_abmil_explain
+    if cfg is not None and hasattr(cfg, "IH_ABMIL_EXPLAIN"):
+      explain_cfg = dict(getattr(cfg, "IH_ABMIL_EXPLAIN", {}) or {})
+    export_explain = bool(explain_cfg.get("export_explain_onnx", explain_cfg.get("enable", False)))
+    if export_explain:
+      artifacts["slide_encoder_explain"] = self._build_slide_explain_export_module()
+    return artifacts
 
   def init_loss(self, loss) -> torch.nn.Module:
     if loss is None:
@@ -467,34 +728,70 @@ class HierarchicalMIL(MIL):
       )
     )
 
+  def _is_clam_mb4_neck(self) -> bool:
+    neck = self.model.neck # type: ignore
+    return neck.__class__.__name__ == "CLAMMB4"
+
   def _forward_tensor(
     self,
     batch_data: Union[torch.Tensor, Dict[str, torch.Tensor]],
     return_flow: bool = False
   ) -> Union[Tuple[Any, ...], Dict[str, Any]]:
     backbone = self._collect_embedding_list(batch_data)
-    neck, atten_weights, atten_logits = self.model.neck(backbone) # type: ignore
-    primary_logits = self.model.primary_head(neck) # type: ignore
-    marginal_logits = self.model.marginal_head(neck) # type: ignore
-    secondary_logits = {
-      name: head(neck)
-      for name, head in self.model.secondary_heads.items() # type: ignore
-    }
+    if self._is_clam_mb4_neck():
+      neck_module = self.model.neck # type: ignore
+      z_fuse, atten_weights, atten_logits, z_branches, primary_branch_logits = (
+        neck_module.forward_with_branches(backbone)
+      )
+      marginal_logits = self.model.marginal_head(z_fuse) # type: ignore
+      primary_logits = primary_branch_logits
+      refine = self.model.primary_head(z_fuse) # type: ignore
+      if refine.shape == primary_logits.shape:
+        primary_logits = primary_logits + refine
+
+      secondary_logits = {}
+      for head_name, head in self.model.secondary_heads.items(): # type: ignore
+        branch_idx = self.primary_head_keys.index(head_name)
+        branch_outputs = []
+        for z_stack in z_branches:
+          branch_outputs.append(head(z_stack[branch_idx:branch_idx + 1]))
+        secondary_logits[head_name] = torch.cat(branch_outputs, dim=0)
+    else:
+      neck, atten_weights, atten_logits = self.model.neck(backbone) # type: ignore
+      primary_logits = self.model.primary_head(neck) # type: ignore
+      marginal_logits = self.model.marginal_head(neck) # type: ignore
+      secondary_logits = {
+        name: head(neck)
+        for name, head in self.model.secondary_heads.items() # type: ignore
+      }
+      z_fuse = neck
+      z_branches = None
 
     if return_flow:
-      return dict(
+      flow = dict(
         backbone=backbone,
         atten_weights=atten_weights,
         atten_logits=atten_logits,
-        neck=neck,
+        neck=z_fuse,
         primary_logits=primary_logits,
         marginal_logits=marginal_logits,
         secondary_logits=secondary_logits,
       )
+      if z_branches is not None:
+        flow["z_branches"] = z_branches
+      return flow
     return atten_weights, atten_logits, primary_logits, marginal_logits, secondary_logits
 
   def _build_slide_export_module(self) -> torch.nn.Module:
+    if self._is_clam_mb4_neck():
+      return _HierarchicalMilClamMb4Export(self).eval()
     return _HierarchicalMilExport(self).eval()
+
+  @torch.inference_mode()
+  def predict(self, batch_data, batch_info):
+    return_flow = self.ih_abmil_explain_enabled()
+    output = self._forward_tensor(batch_data, return_flow=return_flow)
+    return self.postprocess(output, batch_info)
 
   @staticmethod
   def _compute_secondary_outputs_static(
@@ -668,12 +965,14 @@ class HierarchicalMIL(MIL):
     return loss
 
   def _postprocess(self, batch_data, batch_info: DataSample) -> DataSample:
+    backbone_list = None
     if isinstance(batch_data, dict):
       atten_weights = batch_data["atten_weights"]
       atten_logits = batch_data["atten_logits"]
       primary_logits = batch_data["primary_logits"]
       marginal_logits = batch_data["marginal_logits"]
       secondary_logits = batch_data["secondary_logits"]
+      backbone_list = batch_data.get("backbone", None)
     else:
       atten_weights, atten_logits, primary_logits, marginal_logits, secondary_logits = batch_data
 
@@ -737,5 +1036,59 @@ class HierarchicalMIL(MIL):
         tailk_atten_indices=tailk_indices,
         tailk_atten_scores=tailk_scores,
       ))
+
+    if self.ih_abmil_explain_enabled() and backbone_list is not None:
+      from slimai.explain.patch_path import evaluate_bag_patch_consistency
+
+      patch_primary_list: List[torch.Tensor] = []
+      patch_marginal_list: List[torch.Tensor] = []
+      patch_conditional_list: List[torch.Tensor] = []
+      slide_primary_agg: List[torch.Tensor] = []
+      slide_marginal_agg: List[torch.Tensor] = []
+      slide_conditional_agg: List[torch.Tensor] = []
+      consistency_flags: List[Dict[str, Any]] = []
+
+      threshold = float(self.ih_abmil_explain.get("consistency_threshold", 0.15))
+
+      for sample_idx, (embeddings, atten) in enumerate(zip(backbone_list, atten_weights)):
+        if not torch.is_tensor(embeddings):
+          embeddings = torch.as_tensor(embeddings, dtype=torch.float32)
+        if not torch.is_tensor(atten):
+          atten = self._normalize_single_attention(atten)
+        patch_out = self._compute_patch_path_for_sample(embeddings, atten)
+        patch_primary_list.append(patch_out["patch_primary_softmax"].detach().cpu())
+        patch_marginal_list.append(patch_out["patch_marginal_softmax"].detach().cpu())
+        patch_conditional_list.append(patch_out["patch_conditional_softmax"].detach().cpu())
+        slide_primary_agg.append(patch_out["slide_primary_from_patches"].detach().cpu())
+        slide_marginal_agg.append(patch_out["slide_marginal_from_patches"].detach().cpu())
+        slide_conditional_agg.append(patch_out["slide_conditional_from_patches"].detach().cpu())
+
+        bag_primary = primary_softmax[sample_idx].detach().cpu()
+        bag_cond = secondary_output["conditional_softmax"][sample_idx].detach().cpu()
+        consistency_flags.append(
+          dict(
+            primary=evaluate_bag_patch_consistency(
+              bag_primary,
+              patch_out["slide_primary_from_patches"].detach().cpu(),
+              threshold=threshold,
+            ),
+            conditional=evaluate_bag_patch_consistency(
+              bag_cond,
+              patch_out["slide_conditional_from_patches"].detach().cpu(),
+              threshold=threshold,
+            ),
+          )
+        )
+
+      batch_info.output.update(
+        dict(
+          patch_primary_softmax=patch_primary_list,
+          patch_marginal_softmax=patch_marginal_list,
+          patch_conditional_softmax=patch_conditional_list,
+          slide_primary_from_patches=slide_primary_agg,
+          slide_marginal_from_patches=slide_marginal_agg,
+          slide_conditional_from_patches=slide_conditional_agg,
+          patch_path_consistency=consistency_flags,
+        )
+      )
     return batch_info
-  

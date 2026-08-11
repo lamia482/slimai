@@ -216,6 +216,9 @@ def run_export_validation(
   show_progress: bool = True,
   disable_log: bool = False,
   onnx_meta: Optional[Dict[str, Any]] = None,
+  slide_encoder_explain: Optional[torch.nn.Module] = None,
+  slide_explain_onnx_path: Optional[Path] = None,
+  slide_explain_output_names: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
   del disable_log
   output_dir = Path(output_dir)
@@ -360,6 +363,55 @@ def run_export_validation(
     )
     top_progress.update(1)
 
+    if (
+      slide_encoder_explain is not None
+      and slide_explain_onnx_path is not None
+      and slide_explain_output_names
+    ):
+      explain_runner = OrtRunner(Path(slide_explain_onnx_path), provider=ort_provider)
+      explain_names = list(slide_explain_output_names)
+
+      def run_v2b_trial(*, trial_idx: int, batch_size: int, rng: np.random.Generator):
+        embedding = torch.randn(batch_size, embedding_dim, device=device)
+        with torch.inference_mode():
+          pt_out = pt_outputs_to_dict(slide_encoder_explain(embedding), explain_names)
+        ort_out = explain_runner.run({SLIDE_INPUT: embedding.numpy().astype(np.float32)})
+        per_output, passed = compare_outputs(
+          pt_out,
+          ort_out,
+          explain_names,
+          parity_max_tol=parity_max_tol,
+          parity_mean_tol=parity_mean_tol,
+        )
+        return dict(batch_size=batch_size, per_output=per_output, passed=passed)
+
+      with ValidationPhaseTimer(timing, "v2b"):
+        v2b_trials = _run_parity_trials(
+          num_trials=num_trials,
+          seed=seed,
+          batch_min=batch_min,
+          batch_max=batch_max,
+          desc="V2b explain parity",
+          show_progress=show_progress,
+          trial_fn=run_v2b_trial,
+        )
+      v2b_outputs, v2b_passed = summarize_parity_outputs(
+        output_names=explain_names,
+        per_trial_metrics=v2b_trials["per_trial"],
+        parity_max_tol=parity_max_tol,
+        parity_mean_tol=parity_mean_tol,
+      )
+      report_data["v2b"] = dict(
+        name="slide_encoder_explain_ort_parity",
+        num_trials=num_trials,
+        batch_size_range=[batch_min, batch_max],
+        per_trial_batch_size=v2b_trials["batch_sizes"],
+        outputs=v2b_outputs,
+        passed=v2b_passed,
+      )
+    else:
+      report_data["v2b"] = dict(skipped=True, passed=True)
+
     calibration_payload = None
 
     def run_v3_trial(*, trial_idx: int, batch_size: int, rng: np.random.Generator):
@@ -467,7 +519,7 @@ def run_export_validation(
 
   checks = [
     report_data.get(k, {}).get("passed", True)
-    for k in ["l0", "l1", "v1", "v1_hf", "v2", "v3", "v4"]
+    for k in ["l0", "l1", "v1", "v1_hf", "v2", "v2b", "v3", "v4"]
   ]
   report_data["summary"]["passed"] = all(bool(x) for x in checks if x is not None)
   if onnx_meta:

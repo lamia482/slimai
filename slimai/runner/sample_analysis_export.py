@@ -190,6 +190,87 @@ def _extract_topk(output_root: Dict[str, Any], key_indices: str, key_scores: str
   return records
 
 
+def _build_patch_level_dict(
+  probs: List[float],
+  *,
+  class_names: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+  if not probs:
+    return dict(label=-1, name="", conf=0.0, probs=[])
+  arr = [float(p) for p in probs]
+  label = int(max(range(len(arr)), key=lambda i: arr[i])) if arr else -1
+  conf = arr[label] if label >= 0 else 0.0
+  name = ""
+  if class_names and 0 <= label < len(class_names):
+    name = str(class_names[label])
+  return dict(label=label, name=name, conf=conf, probs=arr)
+
+
+def _extract_patch_tensor_list(output_root: Dict[str, Any], key: str) -> Optional[List[List[float]]]:
+  raw = output_root.get(key, None)
+  if raw is None:
+    return None
+  plain = _to_plain(raw)
+  if isinstance(plain, list) and len(plain) > 0:
+    if isinstance(plain[0], list):
+      return plain
+    if isinstance(plain[0], (int, float)):
+      return [plain]
+  return None
+
+
+def _build_patches_v3(
+  coords: List[Any],
+  attentions: List[Optional[float]],
+  *,
+  patch_primary: Optional[List[List[float]]] = None,
+  patch_marginal: Optional[List[List[float]]] = None,
+  patch_conditional: Optional[List[List[float]]] = None,
+  class_names: Optional[List[str]] = None,
+  secondary_class_names: Optional[List[str]] = None,
+  base_saliency: str = "pred_slide_class",
+  pred_slide_conditional: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+  from slimai.explain.patch_path import compute_patch_saliency
+
+  patches: List[Dict[str, Any]] = []
+  n = len(coords)
+  for idx in range(n):
+    coord_list = _to_list(coords[idx])
+    attention = attentions[idx] if idx < len(attentions) else None
+    patch: Dict[str, Any] = {
+      "patch_id": idx,
+      "coords": [(_as_float(v) if _as_float(v) is not None else v) for v in coord_list],
+      "attention": attention,
+    }
+    if patch_primary is not None and idx < len(patch_primary):
+      patch["primary"] = _build_patch_level_dict(patch_primary[idx], class_names=class_names)
+    if patch_marginal is not None and idx < len(patch_marginal):
+      patch["marginal"] = _build_patch_level_dict(
+        patch_marginal[idx],
+        class_names=secondary_class_names,
+      )
+    if patch_conditional is not None and idx < len(patch_conditional):
+      patch["conditional"] = _build_patch_level_dict(
+        patch_conditional[idx],
+        class_names=secondary_class_names,
+      )
+    if patch_conditional is not None and idx < len(patch_conditional) and attention is not None:
+      try:
+        import torch
+        sal = compute_patch_saliency(
+          torch.tensor([float(attention)]),
+          torch.tensor([patch_conditional[idx]], dtype=torch.float32),
+          base_saliency=base_saliency,
+          pred_slide_class=pred_slide_conditional,
+        )
+        patch["saliency"] = float(sal[0].item())
+      except Exception:
+        pass
+    patches.append(patch)
+  return patches
+
+
 def _build_patches(coords: List[Any], attentions: List[Optional[float]]) -> List[Dict[str, Any]]:
   patches: List[Dict[str, Any]] = []
   for idx, coord in enumerate(coords):
@@ -410,6 +491,8 @@ def _build_detail_record(
   sample_random_seed: int,
   include_raw_output: bool = False,
   include_raw_meta: bool = False,
+  ih_abmil_explain: Optional[Dict[str, Any]] = None,
+  secondary_global_parent_idx: Optional[List[int]] = None,
 ) -> Dict[str, Any]:
   sample = _as_dict(item)
   meta = _pick_dict(sample, "meta")
@@ -427,8 +510,35 @@ def _build_detail_record(
   coords = _to_list(meta.get("coords", []))
   attentions = _extract_attention_vector(output_root, meta)
 
+  explain_cfg = dict(ih_abmil_explain or {})
+  patch_primary_raw = _extract_patch_tensor_list(output_root, "patch_primary_softmax")
+  use_v3 = patch_primary_raw is not None and len(patch_primary_raw) > 0
+  if use_v3 and isinstance(patch_primary_raw[0], list):
+    patch_primary = patch_primary_raw
+    patch_marginal_list = _extract_patch_tensor_list(output_root, "patch_marginal_softmax")
+    patch_cond_list = _extract_patch_tensor_list(output_root, "patch_conditional_softmax")
+    patch_marginal = patch_marginal_list if patch_marginal_list else None
+    patch_conditional = patch_cond_list if patch_cond_list else None
+    merged_cfg = dict(explain_cfg.get("merged_heatmap", {}) or {})
+    base_saliency = str(merged_cfg.get("base_saliency", "pred_slide_class"))
+    patches = _build_patches_v3(
+      coords,
+      attentions,
+      patch_primary=patch_primary,
+      patch_marginal=patch_marginal,
+      patch_conditional=patch_conditional,
+      class_names=class_names,
+      secondary_class_names=secondary_class_names,
+      base_saliency=base_saliency,
+      pred_slide_conditional=pred_label_secondary_conditional,
+    )
+    schema_version = "sample_analysis_detail_v3"
+  else:
+    patches = _build_patches(coords, attentions)
+    schema_version = "sample_analysis_detail_v2"
+
   detail = {
-    "schema_version": "sample_analysis_detail_v2",
+    "schema_version": schema_version,
     "split": split,
     "indice": row.get("indice", None),
     "h5_path": h5_path,
@@ -457,12 +567,54 @@ def _build_detail_record(
     },
     "topk": _extract_topk(output_root, "topk_atten_indices", "topk_atten_scores"),
     "tailk": _extract_topk(output_root, "tailk_atten_indices", "tailk_atten_scores"),
-    "patches": _build_patches(coords, attentions),
+    "patches": patches,
     "meta": {
       "patch_num": _as_int(meta.get("patch_num")),
       "source_pkl": str(source_pkl),
     },
   }
+
+  if use_v3:
+    consistency_list = output_root.get("patch_path_consistency", [])
+    slide_summary: Dict[str, Any] = dict(
+      bag_path=dict(
+        primary_pred=pred_label,
+        conditional_pred=pred_label_secondary_conditional,
+      ),
+    )
+    if isinstance(consistency_list, list) and len(consistency_list) > 0:
+      cons = _to_plain(consistency_list[0])
+      if isinstance(cons, dict):
+        slide_summary["patch_path_consistency"] = cons
+        primary_cons = cons.get("primary", {})
+        cond_cons = cons.get("conditional", {})
+        slide_summary["consistent"] = bool(
+          primary_cons.get("consistent", True) and cond_cons.get("consistent", True)
+        )
+    detail["slide_summary"] = slide_summary
+
+    if explain_cfg.get("enable", True):
+      from slimai.explain.atlas_regions import build_hot_regions
+
+      merged_cfg = dict(explain_cfg.get("merged_heatmap", {}) or {})
+      saliency_vals = [p.get("saliency", 0.0) for p in patches]
+      cond_probs = [p.get("conditional", {}).get("probs", []) for p in patches]
+      parent_idx = list(secondary_global_parent_idx or [])
+      hot_regions = build_hot_regions(
+        saliency=saliency_vals,
+        patch_conditional_probs=cond_probs,
+        coords=coords,
+        class_names_primary=class_names,
+        class_names_secondary=secondary_class_names,
+        secondary_global_parent_idx=parent_idx,
+        pred_slide_conditional=pred_label_secondary_conditional,
+        hotspot_quantile=float(merged_cfg.get("hotspot_quantile", 0.90)),
+        min_region_patches=int(merged_cfg.get("min_region_patches", 5)),
+        max_regions=int(merged_cfg.get("max_regions", 12)),
+        contour_style=dict(merged_cfg.get("contour_style", {}) or {}),
+      )
+      detail["hot_regions"] = hot_regions
+
   if include_raw_output:
     detail["output"] = _to_plain(output_root)
   if include_raw_meta:
@@ -563,6 +715,8 @@ def write_sample_analysis_bundle(
   progress_name: str = "sample_analysis_export_progress.json",
   merge_existing_outputs: bool = True,
   export_detail_for: str = "sampled",
+  ih_abmil_explain: Optional[Dict[str, Any]] = None,
+  secondary_global_parent_idx: Optional[List[int]] = None,
 ) -> Dict[str, Any]:
   export_detail_for = _normalize_export_detail_for(export_detail_for)
   start_all = time.perf_counter()
@@ -759,6 +913,8 @@ def write_sample_analysis_bundle(
           sample_random_seed=sample_random_seed,
           include_raw_output=include_raw_output,
           include_raw_meta=include_raw_meta,
+          ih_abmil_explain=ih_abmil_explain,
+          secondary_global_parent_idx=secondary_global_parent_idx,
         )
         try:
           _write_json_obj(detail_path, detail)
@@ -852,6 +1008,8 @@ def write_sample_analysis_bundle(
             sample_random_seed=sample_random_seed,
             include_raw_output=include_raw_output,
             include_raw_meta=include_raw_meta,
+            ih_abmil_explain=ih_abmil_explain,
+            secondary_global_parent_idx=secondary_global_parent_idx,
           )
           future = executor.submit(_write_json_obj, detail_path, detail)
           pending[future] = (idx, detail_path, reasons, detail_rel)
@@ -1108,10 +1266,34 @@ def write_sample_analysis_bundle(
   }
   _write_json_text(manifest_path, json.dumps(manifest_payload, ensure_ascii=False, indent=2))
 
+  atlas_summary_file = ""
+  if ih_abmil_explain and bool(ih_abmil_explain.get("enable", False)):
+    try:
+      from slimai.explain.atlas_report import render_atlas_report_section
+
+      sample_regions: List[Dict[str, Any]] = []
+      for json_file in sorted(detail_dir.glob("*.json"))[:3]:
+        payload = json.loads(json_file.read_text(encoding="utf-8"))
+        if payload.get("schema_version") != "sample_analysis_detail_v3":
+          continue
+        regions = payload.get("hot_regions", [])
+        if isinstance(regions, list) and len(regions) > 0:
+          sample_regions = regions
+          break
+      atlas_path = work_dir / "atlas_summary.html"
+      atlas_path.write_text(
+        "<html><body>" + render_atlas_report_section(sample_regions) + "</body></html>",
+        encoding="utf-8",
+      )
+      atlas_summary_file = str(atlas_path)
+    except Exception:
+      atlas_summary_file = ""
+
   return {
     "xlsx_file": str(xlsx_path),
     "detail_dir": str(detail_dir),
     "manifest_file": str(manifest_path),
+    "atlas_summary_file": atlas_summary_file,
     "row_count": int(len(df)),
     "json_row_count": int(sum(s.get("json_row_count", 0) for s in merged_split_stats)),
     "json_written_count": int(sum(s.get("json_written_count", 0) for s in merged_split_stats)),

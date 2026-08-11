@@ -16,6 +16,7 @@ from slimai.helper import help_utils
 from slimai.models.arch.mil import (
   HierarchicalMIL,
   MIL,
+  SLIDE_ENCODER_EXPLAIN_OUTPUT_NAMES,
   SLIDE_ENCODER_INPUT_NAME,
   SLIDE_ENCODER_OUTPUT_NAMES_HIERARCHICAL,
   SLIDE_ENCODER_OUTPUT_NAMES_MIL,
@@ -54,6 +55,11 @@ class Exporter:
     self.artifacts = self.arch.export_artifacts(cache_dir=cache_dir, cfg=self.cfg)
     self.patch_encoder = revert_sync_batchnorm(self.artifacts["patch_encoder"]).eval()
     self.slide_encoder = revert_sync_batchnorm(self.artifacts["slide_encoder"]).eval()
+    self.slide_encoder_explain = None
+    if "slide_encoder_explain" in self.artifacts:
+      self.slide_encoder_explain = revert_sync_batchnorm(
+        self.artifacts["slide_encoder_explain"]
+      ).eval()
     self.preprocess = self.artifacts.get("preprocess", {})
     help_utils.print_log("Export bundle loaded successfully", disable_log=self.disable_log)
     return
@@ -94,6 +100,8 @@ class Exporter:
     embedding_dummy = torch.randn(trace_patches, embedding_dim, device=device)
 
     export_steps = ["patch_encoder", "slide_encoder"]
+    if self.slide_encoder_explain is not None:
+      export_steps.append("slide_encoder_explain")
     step_iter = validation_progress(
       export_steps,
       total=len(export_steps),
@@ -104,6 +112,7 @@ class Exporter:
     )
     patch_onnx = None
     slide_onnx = None
+    slide_explain_onnx = None
     for step in step_iter:
       if step == "patch_encoder":
         patch_onnx = export_onnx(
@@ -119,7 +128,7 @@ class Exporter:
           opset_version=opset_version,
           device=device,
         )
-      else:
+      elif step == "slide_encoder":
         slide_onnx = export_onnx(
           self.slide_encoder,
           embedding_dummy,
@@ -134,6 +143,26 @@ class Exporter:
           opset_version=opset_version,
           device=device,
         )
+      elif step == "slide_encoder_explain" and self.slide_encoder_explain is not None:
+        explain_dynamic = {
+          SLIDE_ENCODER_INPUT_NAME: {0: "num_patches"},
+          "attention_weights": {0: "num_patches"},
+          "patch_primary_softmax": {0: "num_patches"},
+          "patch_marginal_softmax": {0: "num_patches", 1: "num_marginal_classes"},
+          "patch_conditional_softmax": {0: "num_patches", 1: "num_conditional_classes"},
+          "patch_marginal_saliency": {0: "num_patches", 1: "num_marginal_classes"},
+          "patch_conditional_saliency": {0: "num_patches", 1: "num_conditional_classes"},
+        }
+        slide_explain_onnx = export_onnx(
+          self.slide_encoder_explain,
+          embedding_dummy,
+          output_path / "slide_encoder_explain.onnx",
+          input_names=[SLIDE_ENCODER_INPUT_NAME],
+          output_names=list(SLIDE_ENCODER_EXPLAIN_OUTPUT_NAMES),
+          dynamic_axes=explain_dynamic,
+          opset_version=opset_version,
+          device=device,
+        )
 
     taxonomy = extract_taxonomy(self.cfg)
     taxonomy = attach_label_catalog_to_taxonomy(
@@ -144,9 +173,16 @@ class Exporter:
     export_meta = dict(
       opset_version=opset_version,
       device=device,
-      schema_version="hier_v3" if self.is_hierarchical else "mil_v2",
+      schema_version=(
+        "hier_v3_explain"
+        if self.is_hierarchical and self.slide_encoder_explain is not None
+        else ("hier_v3" if self.is_hierarchical else "mil_v2")
+      ),
       slide_output_names=list(self.slide_output_names),
     )
+    if self.slide_encoder_explain is not None:
+      export_meta["slide_explain_output_names"] = list(SLIDE_ENCODER_EXPLAIN_OUTPUT_NAMES)
+      export_meta["pipeline"] = ["patch_encoder", "slide_encoder", "slide_encoder_explain"]
     if self.is_hierarchical:
       export_meta["num_secondary_classes"] = int(getattr(self.arch, "global_secondary_num_classes", 0))
       splits = []
@@ -176,6 +212,16 @@ class Exporter:
         outputs=[{"name": name} for name in self.slide_output_names],
       ),
     )
+    if self.slide_encoder_explain is not None:
+      manifest_extra = dict(
+        slide_encoder_explain_spec=dict(
+          file="slide_encoder_explain.onnx",
+          inputs=[{"name": SLIDE_ENCODER_INPUT_NAME, "shape": ["N", embedding_dim]}],
+          outputs=[{"name": name} for name in SLIDE_ENCODER_EXPLAIN_OUTPUT_NAMES],
+        ),
+      )
+      # append to manifest via write_export_manifest kwargs if supported; store in export_meta
+      export_meta["slide_encoder_explain"] = manifest_extra["slide_encoder_explain_spec"]
 
     if not skip_validation:
       run_export_validation(
@@ -209,12 +255,18 @@ class Exporter:
         show_progress=show_progress,
         disable_log=self.disable_log,
         onnx_meta=dict(opset_version=opset_version, device=device),
+        slide_encoder_explain=self.slide_encoder_explain,
+        slide_explain_onnx_path=slide_explain_onnx,
+        slide_explain_output_names=(
+          list(SLIDE_ENCODER_EXPLAIN_OUTPUT_NAMES) if self.slide_encoder_explain is not None else None
+        ),
       )
 
     help_utils.print_log(f"Exported ONNX artifacts to {output_path}", disable_log=self.disable_log)
     return dict(
       patch_encoder=patch_onnx,
       slide_encoder=slide_onnx,
+      slide_encoder_explain=slide_explain_onnx,
       manifest=output_path / "export_manifest.json",
       validation_report=output_path / "validation_main.html",
       calibration_pkl=output_path / "calibration_v3_trial0.pkl",

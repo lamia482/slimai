@@ -2093,6 +2093,8 @@ class ExperimentReporter(object):
       print_log("Skip sample analysis export by config/env (SAMPLE_ANALYSIS.enable or SLIMAI_EXPORT_SAMPLE_ANALYSIS)")
       return report_file
     try:
+      ih_cfg = getattr(self.cfg, "IH_ABMIL_EXPLAIN", {}) or {}
+      parent_idx = list(getattr(self.cfg, "SECONDARY_GLOBAL_PARENT_IDX", []) or [])
       bundle_info = write_sample_analysis_bundle(
         work_dir=self.work_dir,
         analysis_result_files=analysis_result_files or ({"test": test_result_file} if test_result_file else {}),
@@ -2101,6 +2103,8 @@ class ExperimentReporter(object):
         secondary_class_names=self.display_secondary_class_names,
         dataset_info=self.dataset_info,
         external_dataset_info=self.external_dataset_info,
+        ih_abmil_explain=dict(ih_cfg) if isinstance(ih_cfg, dict) else None,
+        secondary_global_parent_idx=parent_idx,
       )
       print_log(
         "Saved sample analysis bundle to: {} (rows={}, json_rows={})".format(
@@ -2465,6 +2469,8 @@ class ExperimentReporter(object):
       print_log("Skip sample analysis export by config/env (SAMPLE_ANALYSIS.enable or SLIMAI_EXPORT_SAMPLE_ANALYSIS)")
       return main_file
     try:
+      ih_cfg = getattr(self.cfg, "IH_ABMIL_EXPLAIN", {}) or {}
+      parent_idx = list(getattr(self.cfg, "SECONDARY_GLOBAL_PARENT_IDX", []) or [])
       bundle_info = write_sample_analysis_bundle(
         work_dir=self.work_dir,
         analysis_result_files=analysis_result_files,
@@ -2473,6 +2479,8 @@ class ExperimentReporter(object):
         secondary_class_names=self.display_secondary_class_names,
         dataset_info=self.dataset_info,
         external_dataset_info=self.external_dataset_info,
+        ih_abmil_explain=dict(ih_cfg) if isinstance(ih_cfg, dict) else None,
+        secondary_global_parent_idx=parent_idx,
       )
       print_log(
         "Saved sample analysis bundle to: {} (rows={}, json_rows={})".format(
