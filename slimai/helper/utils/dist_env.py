@@ -1,11 +1,13 @@
 import os
 import itertools
 import datetime
+from pathlib import Path
 import torch
 import numpy as np
 import random
-from typing import Dict
+from typing import Dict, Union
 import torch.distributed as dist
+import mmengine
 from . import singleton
 
 
@@ -183,6 +185,20 @@ class DistEnv(object):
     return data
   
   @classmethod
+  def flush_accelerator(cls):
+    """Drain pending accelerator ops before collective sync (NPU/CUDA barrier safety)."""
+    if cls.accelerator == "cuda" and torch.cuda.is_available():
+      device = torch.device("cuda", cls.local_rank)
+      torch.cuda.synchronize(device)
+      torch.cuda.empty_cache()
+    elif cls.accelerator == "npu":
+      npu = getattr(torch, "npu", None)
+      if npu is not None and npu.is_available():
+        npu.synchronize()
+        npu.empty_cache()
+    return
+
+  @classmethod
   def sync(cls, data=None, tensor_op="avg"):
     """Reduce data (Tensor or Dict of Tensor) across all processes."""
     if not cls.is_dist_initialized():
@@ -227,6 +243,38 @@ class DistEnv(object):
     dist.all_gather_object(output, data) # auto barrier across all processes
     output = list(itertools.chain(*output)) # type: ignore
     return output
+
+  @classmethod
+  def collect_via_shards(cls, data, *, shard_dir: Union[str, Path], stem: str):
+    """Collect infer results via rank-local shard files instead of all_gather_object."""
+    if not cls.is_dist_initialized() or cls.global_world_size <= 1:
+      return data
+
+    assert (
+      isinstance(data, list)
+    ), "collect_via_shards data must be a list, but got {}".format(type(data))
+
+    shard_dir = Path(shard_dir)
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    shard_file = shard_dir / f"{stem}.rank{cls.global_rank}.pkl"
+    mmengine.dump(data, shard_file)
+
+    if work := dist.barrier(async_op=True):
+      work.wait(timeout=cls.timeout)
+
+    merged = []
+    if cls.is_main_process(local=False):
+      for rank in range(cls.global_world_size):
+        rank_shard = shard_dir / f"{stem}.rank{rank}.pkl"
+        assert rank_shard.exists(), f"missing infer shard: {rank_shard}"
+        merged.extend(mmengine.load(rank_shard))
+      for rank in range(cls.global_world_size):
+        (shard_dir / f"{stem}.rank{rank}.pkl").unlink(missing_ok=True)
+
+    if work := dist.barrier(async_op=True):
+      work.wait(timeout=cls.timeout)
+
+    return merged
 
   @classmethod
   def close_dist(cls):

@@ -334,7 +334,11 @@ class Runner(object):
     pbar.close()
 
     help_utils.print_log(f"Collecting data from all nodes...")
-    results = self.dist.env.collect(results)
+    shard_stem = Path(result_file).stem
+    shard_dir = Path(result_file).parent / ".infer_shards"
+    results = self.dist.env.collect_via_shards(
+      results, shard_dir=shard_dir, stem=shard_stem
+    )
     results = dict(batch_info=results)
 
     if self.dist.env.is_main_process():
@@ -710,11 +714,13 @@ class Runner(object):
     analysis_result_files = {}
     analysis_metrics = {}
 
-    if train_analysis_loader is not None:
+    if train_analysis_loader is not None and not self.cfg.get("SKIP_TRAIN_ANALYSIS", False):
       train_result_file = self.work_dir / "results" / f"analysis_train_best_epoch_{best_epoch}.pkl"
       train_metrics = self.evaluate(train_analysis_loader, train_result_file, phase="train_analysis_best", step=None)
       analysis_result_files["train"] = train_result_file
       analysis_metrics["train"] = self._tensor_to_python(train_metrics)
+    elif train_analysis_loader is not None and self.cfg.get("SKIP_TRAIN_ANALYSIS", False):
+      help_utils.print_log("SKIP_TRAIN_ANALYSIS=True, skip train analysis", level="WARNING")
 
     if self.valid_dataloader is not None:
       valid_result_file = self.work_dir / "results" / f"analysis_valid_best_epoch_{best_epoch}.pkl"
@@ -758,6 +764,7 @@ class Runner(object):
         external_result_files=external_result_files,
         external_test_metrics=external_test_metrics,
       )
+    self.dist.env.flush_accelerator()
     self.dist.env.sync()
     return test_metrics
 
