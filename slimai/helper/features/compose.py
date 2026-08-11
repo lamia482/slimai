@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import importlib
 import json
@@ -69,6 +70,7 @@ class CreateFeatureConfig:
   save_patch_seed: int = 0
   save_patch_compression: str = "none"
   skip_existing_patch: bool = True
+  allow_parallel_runs: bool = False
 
 
 @dataclass(frozen=True)
@@ -194,7 +196,12 @@ def _load_region_np_from_h5(path: Path) -> Optional[np.ndarray]:
 def _append_run_log(run_log: Path, message: str) -> None:
   run_log.parent.mkdir(parents=True, exist_ok=True)
   with open(run_log, "a", encoding="utf-8") as fp:
-    fp.write(f"{_now_iso()} {message}\n")
+    fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+    try:
+      fp.write(f"{_now_iso()} {message}\n")
+      fp.flush()
+    finally:
+      fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
   return
 
 
@@ -208,7 +215,12 @@ def _write_json(path: Path, payload: Dict[str, object]) -> None:
 def _append_jsonl(path: Path, payload: Dict[str, object]) -> None:
   path.parent.mkdir(parents=True, exist_ok=True)
   with open(path, "a", encoding="utf-8") as fp:
-    fp.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+    try:
+      fp.write(json.dumps(payload, ensure_ascii=False) + "\n")
+      fp.flush()
+    finally:
+      fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
   return
 
 
@@ -794,6 +806,9 @@ def _check_existing_config_or_raise(
     "min_tissue_ratio",
     "tissue_shrink",
   ]
+  if config.allow_parallel_runs:
+    # Parallel workers intentionally use disjoint device subsets of the pool.
+    critical_keys = [key for key in critical_keys if key != "devices"]
   new_payload = asdict(config)
   mismatch = []
   for key in critical_keys:
@@ -894,6 +909,23 @@ def _acquire_run_lock(lock_path: Path) -> None:
   return
 
 
+def _register_parallel_worker(out_dir: Path) -> Path:
+  """Non-exclusive marker for parallel create workers (diagnostics only)."""
+  worker_dir = out_dir / "run.workers"
+  worker_dir.mkdir(parents=True, exist_ok=True)
+  worker_path = worker_dir / f"{os.getpid()}.json"
+  _write_json(
+    worker_path,
+    {
+      "pid": os.getpid(),
+      "created_at": _now_iso(),
+      "command": "create.py",
+      "allow_parallel_runs": True,
+    },
+  )
+  return worker_path
+
+
 def _setup_sigint(runtime: RunRuntime, run_log: Path):
   previous = signal.getsignal(signal.SIGINT)
 
@@ -965,8 +997,12 @@ def main(config: CreateFeatureConfig) -> None:
   config_path = out_dir / "config.json"
   preflight_path = out_dir / "preflight.json"
   manifest_path = out_dir / "manifest.jsonl"
+  worker_marker: Optional[Path] = None
 
-  _acquire_run_lock(lock_path)
+  if config.allow_parallel_runs:
+    worker_marker = _register_parallel_worker(out_dir)
+  else:
+    _acquire_run_lock(lock_path)
   _cleanup_stale_tmp_h5(out_dir, run_log)
 
   try:
@@ -1053,13 +1089,15 @@ def main(config: CreateFeatureConfig) -> None:
       _append_run_log(run_log, "preflight_only=1 exit_without_inference=1")
       return
 
-    _write_config_snapshot(
-      config_path,
-      config=config,
-      runtime=runtime,
-      manifest_path=manifest_path,
-      payload_overrides=config_snapshot_overrides,
-    )
+    # Parallel workers must not overwrite pool devices in shared config.json.
+    if not (config.allow_parallel_runs and config_path.is_file()):
+      _write_config_snapshot(
+        config_path,
+        config=config,
+        runtime=runtime,
+        manifest_path=manifest_path,
+        payload_overrides=config_snapshot_overrides,
+      )
 
     if config.manifest_only:
       _append_run_log(run_log, "manifest_only=1 exit_without_inference=1")
@@ -1557,5 +1595,9 @@ def main(config: CreateFeatureConfig) -> None:
         worker_pool.close()
       signal.signal(signal.SIGINT, previous_handler)
   finally:
-    lock_path.unlink(missing_ok=True)
+    if config.allow_parallel_runs:
+      if worker_marker is not None:
+        worker_marker.unlink(missing_ok=True)
+    else:
+      lock_path.unlink(missing_ok=True)
   return

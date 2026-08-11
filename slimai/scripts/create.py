@@ -106,6 +106,12 @@ def parse_args():
     default=True,
     help="Skip patch dump when compatible patch h5 already exists.",
   )
+  parser.add_argument(
+    "--allow-parallel-runs",
+    action=argparse.BooleanOptionalAction,
+    default=False,
+    help="Allow multiple create.py processes to share the same out_dir (skip exclusive run.lock).",
+  )
   return parser.parse_args()
 
 
@@ -150,6 +156,7 @@ def main():
     save_patch_seed=args.save_patch_seed,
     save_patch_compression=args.save_patch_compression,
     skip_existing_patch=args.skip_existing_patch,
+    allow_parallel_runs=args.allow_parallel_runs,
   )
   compose_main(config)
   return
