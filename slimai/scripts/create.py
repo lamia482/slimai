@@ -76,6 +76,36 @@ def parse_args():
   parser.add_argument("--preflight-only", action=argparse.BooleanOptionalAction, default=False)
   parser.add_argument("--manifest-only", action=argparse.BooleanOptionalAction, default=False)
   parser.add_argument("--limit", type=int, default=0, help="Only process first N manifest items. 0 means no limit.")
+  parser.add_argument(
+    "--save-patch-strategy",
+    default="none",
+    choices=["none", "all", "random_k", "first_k", "stride_k"],
+    help="Optional raw patch dump strategy. Default none disables dump.",
+  )
+  parser.add_argument(
+    "--save-patch-k",
+    type=int,
+    default=64,
+    help="K for random_k/first_k/stride_k patch dump strategies.",
+  )
+  parser.add_argument(
+    "--save-patch-seed",
+    type=int,
+    default=0,
+    help="RNG seed for random_k patch dump.",
+  )
+  parser.add_argument(
+    "--save-patch-compression",
+    default="none",
+    choices=["none", "gzip", "lzf"],
+    help="H5 compression for dumped image_np. Default none for write speed.",
+  )
+  parser.add_argument(
+    "--skip-existing-patch",
+    action=argparse.BooleanOptionalAction,
+    default=True,
+    help="Skip patch dump when compatible patch h5 already exists.",
+  )
   return parser.parse_args()
 
 
@@ -115,6 +145,11 @@ def main():
     preflight_only=args.preflight_only,
     manifest_only=args.manifest_only,
     limit=args.limit,
+    save_patch_strategy=args.save_patch_strategy,
+    save_patch_k=args.save_patch_k,
+    save_patch_seed=args.save_patch_seed,
+    save_patch_compression=args.save_patch_compression,
+    skip_existing_patch=args.skip_existing_patch,
   )
   compose_main(config)
   return

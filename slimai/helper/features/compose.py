@@ -22,6 +22,7 @@ from tqdm import tqdm
 
 from sdk.reader import get_reader_by_ext
 from .extract import build_feature_extractor
+from .patch_dump import maybe_dump_patches_for_item
 from .pipeline import get_tissue_region
 from .task import (
   InferenceOptions,
@@ -63,6 +64,11 @@ class CreateFeatureConfig:
   preflight_only: bool = False
   manifest_only: bool = False
   limit: int = 0
+  save_patch_strategy: str = "none"
+  save_patch_k: int = 64
+  save_patch_seed: int = 0
+  save_patch_compression: str = "none"
+  skip_existing_patch: bool = True
 
 
 @dataclass(frozen=True)
@@ -113,6 +119,76 @@ def _sec(start_ts: float) -> float:
 
 def _fmt_sec(sec: float) -> str:
   return f"{max(sec, 0.0):.3f}s"
+
+
+def _try_dump_patches(
+  *,
+  config: CreateFeatureConfig,
+  out_dir: Path,
+  wsi_file: str,
+  relative_path: str,
+  preserve_structure: bool,
+  full_region_np: np.ndarray,
+  runtime_params: Dict[str, object],
+  wsi_md5: str,
+  run_log: Path,
+  failed_jsonl: Path,
+  base_payload: Dict[str, object],
+) -> None:
+  """Dump selected raw patches; never raise into the embedding path."""
+  try:
+    result = maybe_dump_patches_for_item(
+      config_strategy=config.save_patch_strategy,
+      config_k=config.save_patch_k,
+      config_seed=config.save_patch_seed,
+      config_compression=config.save_patch_compression,
+      skip_existing_patch=config.skip_existing_patch,
+      out_dir=out_dir,
+      wsi_file=wsi_file,
+      relative_path=relative_path,
+      embedding_tag=config.tag,
+      preserve_structure=preserve_structure,
+      full_region_np=full_region_np,
+      runtime_params=runtime_params,
+      read_scale=float(config.read_scale),
+      patch_size=int(config.patch_size),
+      wsi_md5=wsi_md5 or "",
+    )
+    status = str(result.get("status", ""))
+    if status == "dumped":
+      _append_run_log(
+        run_log,
+        "patch_dump status=dumped wsi={} selected={} full={} path={}".format(
+          wsi_file,
+          result.get("selected_count"),
+          result.get("full_patch_count"),
+          result.get("path"),
+        ),
+      )
+    elif status not in {"skipped_none", "skipped_empty_region", "skipped_empty_selection", "skipped_existing"}:
+      _append_run_log(run_log, f"patch_dump status={status} wsi={wsi_file} result={result}")
+  except Exception as exc:
+    payload = dict(base_payload)
+    payload["status"] = "patch_dump_failed"
+    payload["error_type"] = type(exc).__name__
+    payload["error"] = str(exc)
+    payload["traceback"] = _short_traceback(exc)
+    _append_jsonl(failed_jsonl, payload)
+    _append_run_log(
+      run_log,
+      f"patch_dump_failed wsi={wsi_file} error={type(exc).__name__}:{exc}",
+    )
+  return
+
+
+def _load_region_np_from_h5(path: Path) -> Optional[np.ndarray]:
+  try:
+    with h5py.File(path.as_posix(), "r") as fp:
+      if "region_np" not in fp:
+        return None
+      return fp["region_np"][:].astype(np.float32)
+  except Exception:
+    return None
 
 
 def _append_run_log(run_log: Path, message: str) -> None:
@@ -1141,6 +1217,21 @@ def main(config: CreateFeatureConfig) -> None:
                 _fmt_sec(stage_times["source_md5_sec"]),
               ),
             )
+            cached_region_np = _load_region_np_from_h5(expected_h5)
+            if cached_region_np is not None:
+              _try_dump_patches(
+                config=config,
+                out_dir=out_dir,
+                wsi_file=item.wsi_file,
+                relative_path=item.relative_path,
+                preserve_structure=preserve_structure,
+                full_region_np=cached_region_np,
+                runtime_params=runtime_params,
+                wsi_md5=str(payload.get("wsi_md5") or ""),
+                run_log=run_log,
+                failed_jsonl=failed_jsonl,
+                base_payload=base_payload,
+              )
             continue
           stage_times["cache_validate_sec"] += _sec(cache_validate_start)
 
@@ -1171,6 +1262,19 @@ def main(config: CreateFeatureConfig) -> None:
               _append_jsonl(success_jsonl, payload)
               stats["incremental_cache_hit"] += 1
               perf_totals["cache_hit_total_sec"] += payload["perf"]["wsi_total_sec"]  # type: ignore[index]
+              _try_dump_patches(
+                config=config,
+                out_dir=out_dir,
+                wsi_file=item.wsi_file,
+                relative_path=item.relative_path,
+                preserve_structure=preserve_structure,
+                full_region_np=incremental_state.region_np,
+                runtime_params=runtime_params,
+                wsi_md5=str(payload.get("wsi_md5") or ""),
+                run_log=run_log,
+                failed_jsonl=failed_jsonl,
+                base_payload=base_payload,
+              )
               continue
             region_np = incremental_state.region_np
             tissue = None
@@ -1199,6 +1303,19 @@ def main(config: CreateFeatureConfig) -> None:
             source_md5_start = time.perf_counter()
             wsi_md5 = _file_md5(item.wsi_file)
             stage_times["source_md5_sec"] += _sec(source_md5_start)
+          _try_dump_patches(
+            config=config,
+            out_dir=out_dir,
+            wsi_file=item.wsi_file,
+            relative_path=item.relative_path,
+            preserve_structure=preserve_structure,
+            full_region_np=region_np,
+            runtime_params=runtime_params,
+            wsi_md5=wsi_md5,
+            run_log=run_log,
+            failed_jsonl=failed_jsonl,
+            base_payload=base_payload,
+          )
           encoder_feature_dict: Dict[str, np.ndarray] = {}
           for encoder_name in encoder_list_to_run:
             build_tasks_start = time.perf_counter()
